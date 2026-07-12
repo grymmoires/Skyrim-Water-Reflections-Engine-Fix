@@ -1,0 +1,10 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "water-reflections-engine-fix",
+  "version-semver": "0.9.1",
+  "dependencies": [
+    "minhook",
+    "rapidcsv",
+    "spdlog"
+  ]
+}

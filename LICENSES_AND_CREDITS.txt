@@ -1,0 +1,15 @@
+Skyrim Water Reflections Engine Fix 0.9.1-beta
+
+Author: Rynfri
+
+This package includes an SKSE plugin built with:
+
+- CommonLibSSE-NG / CommonLibVR, alandtse NG lineage
+- SKSE
+- MinHook
+- spdlog
+- vcpkg dependency tooling
+
+The engine repair design is based on reverse-engineering and runtime evidence from the Water Shader Smasher diagnostic/prototype lineage, including ARR writer-site review and MOM/ARR gate testing.
+
+No Bethesda assets are included.

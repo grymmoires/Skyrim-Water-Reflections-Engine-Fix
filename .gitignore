@@ -1,0 +1,25 @@
+# CMake and Visual Studio build products
+/build/
+/build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.tlog
+*.pdb
+*.ipdb
+*.iobj
+*.obj
+*.lib
+*.exp
+
+# vcpkg installation trees
+/vcpkg_installed/
+
+# Packaged runtime output and local logs
+/dist/
+*.dll
+*.log
