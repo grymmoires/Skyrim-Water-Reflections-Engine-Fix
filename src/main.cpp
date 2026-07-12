@@ -46,12 +46,16 @@ namespace
 	constexpr REL::Version SUPPORTED_RUNTIME{ 1, 6, 1170, 0 };
 
 	constexpr std::uintptr_t MIN_CANONICAL_POINTER = 0x10000;
+
+	// SkyrimSE 1.6.1170 anchors. Whole-binary xrefs establish 0x5202B0 as the sole
+	// reflections constructor and +0x40 writer, with no repoint or clone path.
 	constexpr std::uintptr_t BS_WATER_SHADER_MATERIAL_VTABLE_RVA = 0x1AC02F8;
 	constexpr std::uintptr_t BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_RVA = 0x14EE970;
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_DTOR_RVA = 0x527480;
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_CTOR_STORE_RVA = 0x5202B0;
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET = 0x40;
 	constexpr std::uintptr_t BS_REFCOUNT_OFFSET = 0x8;
+	constexpr std::uint32_t  MAX_REFCOUNT_CAS_ATTEMPTS = 16;
 
 	constexpr std::array<std::uint8_t, 15> BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_BYTES{
 		0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xDA, 0x48, 0x8B, 0xF9
@@ -74,25 +78,32 @@ namespace
 		std::uint32_t summaryEveryN{ 512 };
 	};
 
-	Config g_config;
+	struct RepairState
+	{
+		ReflectionsCtor_t ctorOriginal{ nullptr };
+		ReflectionsDtor_t dtorOriginal{ nullptr };
+		std::atomic_bool  installAttempted{ false };
+		std::atomic_bool  armed{ false };
+	};
 
-	ReflectionsCtor_t g_reflectionsCtorOriginal{ nullptr };
-	ReflectionsDtor_t g_reflectionsDtorOriginal{ nullptr };
+	struct RepairTelemetry
+	{
+		std::atomic<std::uint64_t> ctorHits{ 0 };
+		std::atomic<std::uint64_t> dtorHits{ 0 };
+		std::atomic<std::uint64_t> addRefs{ 0 };
+		std::atomic<std::uint64_t> decRefs{ 0 };
+		std::atomic<std::uint64_t> zeroCrossings{ 0 };
+		std::atomic<std::uint64_t> invalidMaterials{ 0 };
+		std::atomic<std::uint64_t> addRefFailures{ 0 };
+		std::atomic<std::uint64_t> decRefFailures{ 0 };
+		std::atomic<std::uint64_t> interlockedFailures{ 0 };
+		std::atomic<std::int64_t>  netRepairRefs{ 0 };
+		std::atomic<std::uint64_t> lastSummaryEvent{ 0 };
+	};
 
-	std::atomic_bool g_installAttempted{ false };
-	std::atomic_bool g_repairArmed{ false };
-
-	std::atomic<std::uint64_t> g_ctorHits{ 0 };
-	std::atomic<std::uint64_t> g_dtorHits{ 0 };
-	std::atomic<std::uint64_t> g_addRefs{ 0 };
-	std::atomic<std::uint64_t> g_decRefs{ 0 };
-	std::atomic<std::uint64_t> g_zeroCrossings{ 0 };
-	std::atomic<std::uint64_t> g_invalidMaterials{ 0 };
-	std::atomic<std::uint64_t> g_addRefFailures{ 0 };
-	std::atomic<std::uint64_t> g_decRefFailures{ 0 };
-	std::atomic<std::uint64_t> g_interlockedFailures{ 0 };
-	std::atomic<std::int64_t>  g_netRepairRefs{ 0 };
-	std::atomic<std::uint64_t> g_lastSummaryEvent{ 0 };
+	Config          g_config;
+	RepairState     g_repair;
+	RepairTelemetry g_telemetry;
 
 	std::string_view Trim(std::string_view a_value)
 	{
@@ -219,70 +230,61 @@ namespace
 		return value >= MIN_CANONICAL_POINTER && value < 0x0000800000000000ULL && (value % alignof(void*)) == 0;
 	}
 
-	bool IsReadablePointer(const void* a_pointer, std::size_t a_size = sizeof(void*))
+	bool TryQueryAccessibleRegion(
+		const void* a_pointer,
+		std::size_t a_size,
+		REX::W32::MEMORY_BASIC_INFORMATION& a_info)
 	{
 		if (!IsCanonicalPointerValue(a_pointer)) {
 			return false;
 		}
 
-		REX::W32::MEMORY_BASIC_INFORMATION info{};
-		if (REX::W32::VirtualQuery(a_pointer, std::addressof(info), sizeof(info)) == 0) {
+		a_info = {};
+		if (REX::W32::VirtualQuery(a_pointer, std::addressof(a_info), sizeof(a_info)) == 0) {
 			return false;
 		}
-		if (info.state != REX::W32::MEM_COMMIT) {
+		if (a_info.state != REX::W32::MEM_COMMIT) {
 			return false;
 		}
 		constexpr auto pageGuard = 0x00000100u;
-		if ((info.protect & REX::W32::PAGE_NOACCESS) != 0 || (info.protect & pageGuard) != 0) {
+		if ((a_info.protect & REX::W32::PAGE_NOACCESS) != 0 || (a_info.protect & pageGuard) != 0) {
 			return false;
 		}
 
 		const auto begin = reinterpret_cast<std::uintptr_t>(a_pointer);
-		const auto regionBegin = reinterpret_cast<std::uintptr_t>(info.baseAddress);
-		const auto regionEnd = regionBegin + info.regionSize;
-		if (begin < regionBegin || begin > regionEnd) {
+		const auto regionBegin = reinterpret_cast<std::uintptr_t>(a_info.baseAddress);
+		if (begin < regionBegin) {
 			return false;
 		}
-		const auto remaining = regionEnd - begin;
+
+		const auto offset = begin - regionBegin;
+		if (offset > a_info.regionSize) {
+			return false;
+		}
+		const auto remaining = a_info.regionSize - offset;
 		return a_size == 0 || remaining >= a_size;
+	}
+
+	bool IsReadablePointer(const void* a_pointer, std::size_t a_size = sizeof(void*))
+	{
+		REX::W32::MEMORY_BASIC_INFORMATION info{};
+		return TryQueryAccessibleRegion(a_pointer, a_size, info);
 	}
 
 	bool IsWritablePointer(const void* a_pointer, std::size_t a_size = sizeof(void*))
 	{
-		if (!IsCanonicalPointerValue(a_pointer)) {
-			return false;
-		}
-
 		REX::W32::MEMORY_BASIC_INFORMATION info{};
-		if (REX::W32::VirtualQuery(a_pointer, std::addressof(info), sizeof(info)) == 0) {
-			return false;
-		}
-		if (info.state != REX::W32::MEM_COMMIT) {
+		if (!TryQueryAccessibleRegion(a_pointer, a_size, info)) {
 			return false;
 		}
 
-		constexpr auto pageGuard = 0x00000100u;
 		constexpr auto pageReadWrite = 0x00000004u;
 		constexpr auto pageWriteCopy = 0x00000008u;
 		constexpr auto pageExecuteReadWrite = 0x00000040u;
 		constexpr auto pageExecuteWriteCopy = 0x00000080u;
 		const auto protect = info.protect & 0xFFu;
-		if ((info.protect & REX::W32::PAGE_NOACCESS) != 0 || (info.protect & pageGuard) != 0) {
-			return false;
-		}
-		if (protect != pageReadWrite && protect != pageWriteCopy && protect != pageExecuteReadWrite &&
-			protect != pageExecuteWriteCopy) {
-			return false;
-		}
-
-		const auto begin = reinterpret_cast<std::uintptr_t>(a_pointer);
-		const auto regionBegin = reinterpret_cast<std::uintptr_t>(info.baseAddress);
-		const auto regionEnd = regionBegin + info.regionSize;
-		if (begin < regionBegin || begin > regionEnd) {
-			return false;
-		}
-		const auto remaining = regionEnd - begin;
-		return a_size == 0 || remaining >= a_size;
+		return protect == pageReadWrite || protect == pageWriteCopy || protect == pageExecuteReadWrite ||
+		       protect == pageExecuteWriteCopy;
 	}
 
 	bool TryReadPointerField(std::uintptr_t a_base, std::uintptr_t a_offset, std::uintptr_t& a_value)
@@ -299,27 +301,6 @@ namespace
 
 		__try {
 			a_value = *reinterpret_cast<const std::uintptr_t*>(field);
-			return true;
-		} __except (EXCEPTION_EXECUTE_HANDLER) {
-			a_value = 0;
-			return false;
-		}
-	}
-
-	bool TryReadUInt32Field(std::uintptr_t a_base, std::uintptr_t a_offset, std::uint32_t& a_value)
-	{
-		a_value = 0;
-		if (a_base > (std::numeric_limits<std::uintptr_t>::max() - a_offset)) {
-			return false;
-		}
-
-		const auto field = a_base + a_offset;
-		if (!IsReadablePointer(reinterpret_cast<const void*>(field), sizeof(std::uint32_t))) {
-			return false;
-		}
-
-		__try {
-			a_value = *reinterpret_cast<const std::uint32_t*>(field);
 			return true;
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			a_value = 0;
@@ -387,6 +368,7 @@ namespace
 	bool IsExpectedWaterShaderMaterial(std::uintptr_t a_material, std::uintptr_t& a_vtable)
 	{
 		a_vtable = 0;
+		// Historical WSS corruption heuristic; retained pending allocator/RE review.
 		if (a_material == 0 || static_cast<std::uint32_t>(a_material) == 0 ||
 			!IsCanonicalPointerValue(reinterpret_cast<const void*>(a_material))) {
 			return false;
@@ -397,26 +379,17 @@ namespace
 		return a_vtable == REL::Module::get().base() + BS_WATER_SHADER_MATERIAL_VTABLE_RVA;
 	}
 
-	bool TryInterlockedIncrementRefcount(
-		std::uintptr_t a_material,
-		std::uint32_t& a_oldRefcount,
-		std::uint32_t& a_newRefcount)
+	bool TryInterlockedIncrementRefcount(std::uintptr_t a_material)
 	{
-		a_oldRefcount = 0;
-		a_newRefcount = 0;
 		if (!IsWritableUInt32Field(a_material, BS_REFCOUNT_OFFSET)) {
 			return false;
 		}
 
 		const auto field = a_material + BS_REFCOUNT_OFFSET;
 		__try {
-			const auto after = ::InterlockedIncrement(reinterpret_cast<volatile LONG*>(field));
-			a_newRefcount = static_cast<std::uint32_t>(after);
-			a_oldRefcount = a_newRefcount - 1;
+			(void)::InterlockedIncrement(reinterpret_cast<volatile LONG*>(field));
 			return true;
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
-			a_oldRefcount = 0;
-			a_newRefcount = 0;
 			return false;
 		}
 	}
@@ -434,7 +407,9 @@ namespace
 
 		const auto field = reinterpret_cast<volatile LONG*>(a_material + BS_REFCOUNT_OFFSET);
 		__try {
-			for (std::uint32_t attempt = 0; attempt < 16; ++attempt) {
+			// Bound contention work in the destructor path; failure leaves an extra reference
+			// rather than risking an underflow or an unbounded spin.
+			for (std::uint32_t attempt = 0; attempt < MAX_REFCOUNT_CAS_ATTEMPTS; ++attempt) {
 				const auto observed = ::InterlockedCompareExchange(field, 0, 0);
 				if (observed <= 0) {
 					return false;
@@ -462,17 +437,17 @@ namespace
 		SKSE::log::info(
 			"Refcount summary [{}]: armed={} ctorHits={} dtorHits={} addRefs={} decRefs={} netRepairRefs={} zeroCrossings={} invalidMaterials={} addRefFailures={} decRefFailures={} interlockedFailures={}",
 			a_reason,
-			g_repairArmed.load(std::memory_order_acquire),
-			g_ctorHits.load(std::memory_order_relaxed),
-			g_dtorHits.load(std::memory_order_relaxed),
-			g_addRefs.load(std::memory_order_relaxed),
-			g_decRefs.load(std::memory_order_relaxed),
-			g_netRepairRefs.load(std::memory_order_relaxed),
-			g_zeroCrossings.load(std::memory_order_relaxed),
-			g_invalidMaterials.load(std::memory_order_relaxed),
-			g_addRefFailures.load(std::memory_order_relaxed),
-			g_decRefFailures.load(std::memory_order_relaxed),
-			g_interlockedFailures.load(std::memory_order_relaxed));
+			g_repair.armed.load(std::memory_order_acquire),
+			g_telemetry.ctorHits.load(std::memory_order_relaxed),
+			g_telemetry.dtorHits.load(std::memory_order_relaxed),
+			g_telemetry.addRefs.load(std::memory_order_relaxed),
+			g_telemetry.decRefs.load(std::memory_order_relaxed),
+			g_telemetry.netRepairRefs.load(std::memory_order_relaxed),
+			g_telemetry.zeroCrossings.load(std::memory_order_relaxed),
+			g_telemetry.invalidMaterials.load(std::memory_order_relaxed),
+			g_telemetry.addRefFailures.load(std::memory_order_relaxed),
+			g_telemetry.decRefFailures.load(std::memory_order_relaxed),
+			g_telemetry.interlockedFailures.load(std::memory_order_relaxed));
 	}
 
 	void MaybeLogRefcountSummary(std::string_view a_reason)
@@ -482,14 +457,14 @@ namespace
 		}
 
 		const auto events =
-			g_addRefs.load(std::memory_order_relaxed) + g_decRefs.load(std::memory_order_relaxed);
+			g_telemetry.addRefs.load(std::memory_order_relaxed) + g_telemetry.decRefs.load(std::memory_order_relaxed);
 		if (events == 0 || (events % g_config.summaryEveryN) != 0) {
 			return;
 		}
 
-		auto previous = g_lastSummaryEvent.load(std::memory_order_relaxed);
+		auto previous = g_telemetry.lastSummaryEvent.load(std::memory_order_relaxed);
 		while (events > previous) {
-			if (g_lastSummaryEvent.compare_exchange_weak(
+			if (g_telemetry.lastSummaryEvent.compare_exchange_weak(
 					previous,
 					events,
 					std::memory_order_acq_rel,
@@ -513,61 +488,59 @@ namespace
 
 	void AddRefStoredReflectionsMaterial(std::uintptr_t a_reflections)
 	{
-		if (!g_repairArmed.load(std::memory_order_acquire) || a_reflections == 0) {
+		if (!g_repair.armed.load(std::memory_order_acquire) || a_reflections == 0) {
 			return;
 		}
 
 		std::uintptr_t material = 0;
 		if (!TryReadPointerField(a_reflections, TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET, material) || material == 0) {
-			g_addRefFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.addRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
 		std::uintptr_t materialVtable = 0;
 		if (!IsExpectedWaterShaderMaterial(material, materialVtable)) {
-			g_invalidMaterials.fetch_add(1, std::memory_order_relaxed);
-			g_addRefFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.invalidMaterials.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.addRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
-		std::uint32_t oldRefcount = 0;
-		std::uint32_t newRefcount = 0;
-		if (!TryInterlockedIncrementRefcount(material, oldRefcount, newRefcount)) {
-			g_interlockedFailures.fetch_add(1, std::memory_order_relaxed);
-			g_addRefFailures.fetch_add(1, std::memory_order_relaxed);
+		if (!TryInterlockedIncrementRefcount(material)) {
+			g_telemetry.interlockedFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.addRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
-		g_addRefs.fetch_add(1, std::memory_order_relaxed);
-		g_netRepairRefs.fetch_add(1, std::memory_order_relaxed);
+		g_telemetry.addRefs.fetch_add(1, std::memory_order_relaxed);
+		g_telemetry.netRepairRefs.fetch_add(1, std::memory_order_relaxed);
 		MaybeLogRefcountSummary("periodic-addref");
 	}
 
 	void DecRefCapturedReflectionsMaterial(std::uintptr_t a_material)
 	{
-		if (!g_repairArmed.load(std::memory_order_acquire) || a_material == 0) {
+		if (!g_repair.armed.load(std::memory_order_acquire) || a_material == 0) {
 			return;
 		}
 
 		std::uintptr_t materialVtable = 0;
 		if (!IsExpectedWaterShaderMaterial(a_material, materialVtable)) {
-			g_invalidMaterials.fetch_add(1, std::memory_order_relaxed);
-			g_decRefFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.invalidMaterials.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.decRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
 		std::uint32_t oldRefcount = 0;
 		std::uint32_t newRefcount = 0;
 		if (!TryInterlockedDecrementRefcount(a_material, oldRefcount, newRefcount)) {
-			g_interlockedFailures.fetch_add(1, std::memory_order_relaxed);
-			g_decRefFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.interlockedFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.decRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
-		g_decRefs.fetch_add(1, std::memory_order_relaxed);
-		g_netRepairRefs.fetch_sub(1, std::memory_order_relaxed);
+		g_telemetry.decRefs.fetch_add(1, std::memory_order_relaxed);
+		g_telemetry.netRepairRefs.fetch_sub(1, std::memory_order_relaxed);
 		if (oldRefcount == 1) {
-			g_zeroCrossings.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.zeroCrossings.fetch_add(1, std::memory_order_relaxed);
 			DestroyMaterialViaScalarDeletingDtor(a_material);
 		}
 		MaybeLogRefcountSummary("periodic-decref");
@@ -580,10 +553,12 @@ namespace
 		std::uintptr_t a_flags,
 		std::uintptr_t a_arg5)
 	{
-		auto* result = g_reflectionsCtorOriginal ?
-		                   g_reflectionsCtorOriginal(a_this, a_arg2, a_material, a_flags, a_arg5) :
-		                   a_this;
-		g_ctorHits.fetch_add(1, std::memory_order_relaxed);
+		void* result = a_this;
+		if (g_repair.ctorOriginal) {
+			result = g_repair.ctorOriginal(a_this, a_arg2, a_material, a_flags, a_arg5);
+		}
+
+		g_telemetry.ctorHits.fetch_add(1, std::memory_order_relaxed);
 		const auto reflections = reinterpret_cast<std::uintptr_t>(a_this ? a_this : result);
 		AddRefStoredReflectionsMaterial(reflections);
 		return result;
@@ -591,13 +566,13 @@ namespace
 
 	void ReflectionsDtorHook(void* a_this)
 	{
-		g_dtorHits.fetch_add(1, std::memory_order_relaxed);
+		g_telemetry.dtorHits.fetch_add(1, std::memory_order_relaxed);
 		const auto reflections = reinterpret_cast<std::uintptr_t>(a_this);
 		std::uintptr_t material = 0;
 		TryReadPointerField(reflections, TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET, material);
 
-		if (g_reflectionsDtorOriginal) {
-			g_reflectionsDtorOriginal(a_this);
+		if (g_repair.dtorOriginal) {
+			g_repair.dtorOriginal(a_this);
 		}
 
 		DecRefCapturedReflectionsMaterial(material);
@@ -631,7 +606,7 @@ namespace
 		}
 
 		bool expected = false;
-		if (!g_installAttempted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		if (!g_repair.installAttempted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
 			return true;
 		}
 
@@ -690,8 +665,8 @@ namespace
 			return false;
 		}
 
-		g_reflectionsCtorOriginal = reinterpret_cast<ReflectionsCtor_t>(ctorOriginal);
-		g_reflectionsDtorOriginal = reinterpret_cast<ReflectionsDtor_t>(dtorOriginal);
+		g_repair.ctorOriginal = reinterpret_cast<ReflectionsCtor_t>(ctorOriginal);
+		g_repair.dtorOriginal = reinterpret_cast<ReflectionsDtor_t>(dtorOriginal);
 
 		const auto ctorEnableStatus = MH_EnableHook(reinterpret_cast<void*>(ctorAddress));
 		if (ctorEnableStatus != MH_OK) {
@@ -699,8 +674,8 @@ namespace
 				"MinHook enable failed for TESWaterReflections constructor at SkyrimSE.exe+0x{:X}: {}",
 				TES_WATER_REFLECTIONS_CTOR_STORE_RVA,
 				MinHookStatusLabel(ctorEnableStatus));
-			g_reflectionsCtorOriginal = nullptr;
-			g_reflectionsDtorOriginal = nullptr;
+			g_repair.ctorOriginal = nullptr;
+			g_repair.dtorOriginal = nullptr;
 			CleanupHook(ctorAddress);
 			CleanupHook(dtorAddress);
 			return false;
@@ -712,14 +687,14 @@ namespace
 				"MinHook enable failed for TESWaterReflections destructor at SkyrimSE.exe+0x{:X}: {}",
 				TES_WATER_REFLECTIONS_DTOR_RVA,
 				MinHookStatusLabel(dtorEnableStatus));
-			g_reflectionsCtorOriginal = nullptr;
-			g_reflectionsDtorOriginal = nullptr;
+			g_repair.ctorOriginal = nullptr;
+			g_repair.dtorOriginal = nullptr;
 			CleanupHook(ctorAddress);
 			CleanupHook(dtorAddress);
 			return false;
 		}
 
-		g_repairArmed.store(true, std::memory_order_release);
+		g_repair.armed.store(true, std::memory_order_release);
 		SKSE::log::info(
 			"{} armed: ctor=SkyrimSE.exe+0x{:X} dtor=SkyrimSE.exe+0x{:X} materialDtor=SkyrimSE.exe+0x{:X}",
 			PLUGIN_NAME,

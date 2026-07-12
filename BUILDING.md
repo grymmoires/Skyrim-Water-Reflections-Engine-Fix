@@ -23,3 +23,5 @@ cmake --build build --config Release --parallel
 ```
 
 The post-build step assembles the mod-manager layout under `dist/`. Third-party source dependencies are not bundled in this review snapshot; vcpkg resolves the manifest dependencies, and `COMMONLIBSSE_NG_DIR` points CMake at the CommonLibSSE-NG checkout.
+
+Read `TECHNICAL_NOTES.md` before changing the raw addresses, object offsets, pointer validation, refcount operations, or hook lifecycle.
