@@ -39,7 +39,7 @@ namespace
 
 	constexpr auto PLUGIN_NAME = "WaterReflectionsEngineFix"sv;
 	constexpr auto PLUGIN_DISPLAY_NAME = "Skyrim Water Reflections Engine Fix"sv;
-	constexpr auto PLUGIN_VERSION_LABEL = "0.9.1-beta"sv;
+	constexpr auto PLUGIN_VERSION_LABEL = "0.9.2-beta"sv;
 	constexpr auto LOG_FILE_NAME = "WaterReflectionsEngineFix.log"sv;
 	constexpr auto INI_FILE_NAME = "WaterReflectionsEngineFix.ini"sv;
 
@@ -56,6 +56,8 @@ namespace
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET = 0x40;
 	constexpr std::uintptr_t BS_REFCOUNT_OFFSET = 0x8;
 	constexpr std::uint32_t  MAX_REFCOUNT_CAS_ATTEMPTS = 16;
+	constexpr std::size_t    REFLECTIONS_RECORD_CAPACITY = 1024;
+	constexpr std::uintptr_t REFLECTIONS_RECORD_RESERVED = 1;
 
 	constexpr std::array<std::uint8_t, 15> BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_BYTES{
 		0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xDA, 0x48, 0x8B, 0xF9
@@ -84,6 +86,14 @@ namespace
 		ReflectionsDtor_t dtorOriginal{ nullptr };
 		std::atomic_bool  installAttempted{ false };
 		std::atomic_bool  armed{ false };
+		std::atomic_bool  wscfDetectionLogged{ false };
+		std::atomic_bool  recordTableFullLogged{ false };
+	};
+
+	struct ReflectionsMaterialRecord
+	{
+		std::atomic<std::uintptr_t> reflections{ 0 };
+		std::atomic<std::uintptr_t> material{ 0 };
 	};
 
 	struct RepairTelemetry
@@ -97,6 +107,9 @@ namespace
 		std::atomic<std::uint64_t> addRefFailures{ 0 };
 		std::atomic<std::uint64_t> decRefFailures{ 0 };
 		std::atomic<std::uint64_t> interlockedFailures{ 0 };
+		std::atomic<std::uint64_t> recordTableFull{ 0 };
+		std::atomic<std::uint64_t> decRefSkippedNoRecord{ 0 };
+		std::atomic<std::uint64_t> recordMaterialMismatches{ 0 };
 		std::atomic<std::int64_t>  netRepairRefs{ 0 };
 		std::atomic<std::uint64_t> lastSummaryEvent{ 0 };
 	};
@@ -104,6 +117,7 @@ namespace
 	Config          g_config;
 	RepairState     g_repair;
 	RepairTelemetry g_telemetry;
+	std::array<ReflectionsMaterialRecord, REFLECTIONS_RECORD_CAPACITY> g_reflectionsMaterialRecords{};
 
 	std::string_view Trim(std::string_view a_value)
 	{
@@ -368,9 +382,7 @@ namespace
 	bool IsExpectedWaterShaderMaterial(std::uintptr_t a_material, std::uintptr_t& a_vtable)
 	{
 		a_vtable = 0;
-		// Historical WSS corruption heuristic; retained pending allocator/RE review.
-		if (a_material == 0 || static_cast<std::uint32_t>(a_material) == 0 ||
-			!IsCanonicalPointerValue(reinterpret_cast<const void*>(a_material))) {
+		if (a_material == 0 || !IsCanonicalPointerValue(reinterpret_cast<const void*>(a_material))) {
 			return false;
 		}
 		if (!TryReadPointerField(a_material, 0, a_vtable)) {
@@ -435,7 +447,7 @@ namespace
 	void LogRefcountSummary(std::string_view a_reason)
 	{
 		SKSE::log::info(
-			"Refcount summary [{}]: armed={} ctorHits={} dtorHits={} addRefs={} decRefs={} netRepairRefs={} zeroCrossings={} invalidMaterials={} addRefFailures={} decRefFailures={} interlockedFailures={}",
+			"Refcount summary [{}]: armed={} ctorHits={} dtorHits={} addRefs={} decRefs={} netRepairRefs={} zeroCrossings={} invalidMaterials={} addRefFailures={} decRefFailures={} interlockedFailures={} recordTableFull={} decRefSkippedNoRecord={} recordMaterialMismatches={}",
 			a_reason,
 			g_repair.armed.load(std::memory_order_acquire),
 			g_telemetry.ctorHits.load(std::memory_order_relaxed),
@@ -447,7 +459,10 @@ namespace
 			g_telemetry.invalidMaterials.load(std::memory_order_relaxed),
 			g_telemetry.addRefFailures.load(std::memory_order_relaxed),
 			g_telemetry.decRefFailures.load(std::memory_order_relaxed),
-			g_telemetry.interlockedFailures.load(std::memory_order_relaxed));
+			g_telemetry.interlockedFailures.load(std::memory_order_relaxed),
+			g_telemetry.recordTableFull.load(std::memory_order_relaxed),
+			g_telemetry.decRefSkippedNoRecord.load(std::memory_order_relaxed),
+			g_telemetry.recordMaterialMismatches.load(std::memory_order_relaxed));
 	}
 
 	void MaybeLogRefcountSummary(std::string_view a_reason)
@@ -486,6 +501,64 @@ namespace
 		(void)dtor(reinterpret_cast<void*>(a_material), 1);
 	}
 
+	ReflectionsMaterialRecord* ReserveReflectionsMaterialRecord()
+	{
+		for (auto& record : g_reflectionsMaterialRecords) {
+			std::uintptr_t expected = 0;
+			if (record.reflections.compare_exchange_strong(
+					expected,
+					REFLECTIONS_RECORD_RESERVED,
+					std::memory_order_acq_rel,
+					std::memory_order_acquire)) {
+				return std::addressof(record);
+			}
+		}
+		return nullptr;
+	}
+
+	void ReleaseReflectionsMaterialRecord(ReflectionsMaterialRecord& a_record)
+	{
+		a_record.material.store(0, std::memory_order_relaxed);
+		a_record.reflections.store(0, std::memory_order_release);
+	}
+
+	void ActivateReflectionsMaterialRecord(
+		ReflectionsMaterialRecord& a_record,
+		std::uintptr_t a_reflections,
+		std::uintptr_t a_material)
+	{
+		a_record.material.store(a_material, std::memory_order_relaxed);
+		a_record.reflections.store(a_reflections, std::memory_order_release);
+	}
+
+	bool ConsumeReflectionsMaterialRecord(std::uintptr_t a_reflections, std::uintptr_t& a_material)
+	{
+		a_material = 0;
+		if (a_reflections == 0) {
+			return false;
+		}
+
+		for (auto& record : g_reflectionsMaterialRecords) {
+			if (record.reflections.load(std::memory_order_acquire) != a_reflections) {
+				continue;
+			}
+
+			std::uintptr_t expected = a_reflections;
+			if (!record.reflections.compare_exchange_strong(
+					expected,
+					REFLECTIONS_RECORD_RESERVED,
+					std::memory_order_acq_rel,
+					std::memory_order_acquire)) {
+				continue;
+			}
+
+			a_material = record.material.exchange(0, std::memory_order_acq_rel);
+			record.reflections.store(0, std::memory_order_release);
+			return true;
+		}
+		return false;
+	}
+
 	void AddRefStoredReflectionsMaterial(std::uintptr_t a_reflections)
 	{
 		if (!g_repair.armed.load(std::memory_order_acquire) || a_reflections == 0) {
@@ -505,12 +578,24 @@ namespace
 			return;
 		}
 
+		auto* record = ReserveReflectionsMaterialRecord();
+		if (!record) {
+			g_telemetry.recordTableFull.fetch_add(1, std::memory_order_relaxed);
+			if (!g_repair.recordTableFullLogged.exchange(true, std::memory_order_acq_rel)) {
+				SKSE::log::warn(
+					"Reflections material record table is full; leaving this object unrepaired rather than creating an unmatched reference");
+			}
+			return;
+		}
+
 		if (!TryInterlockedIncrementRefcount(material)) {
+			ReleaseReflectionsMaterialRecord(*record);
 			g_telemetry.interlockedFailures.fetch_add(1, std::memory_order_relaxed);
 			g_telemetry.addRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
+		ActivateReflectionsMaterialRecord(*record, a_reflections, material);
 		g_telemetry.addRefs.fetch_add(1, std::memory_order_relaxed);
 		g_telemetry.netRepairRefs.fetch_add(1, std::memory_order_relaxed);
 		MaybeLogRefcountSummary("periodic-addref");
@@ -568,14 +653,29 @@ namespace
 	{
 		g_telemetry.dtorHits.fetch_add(1, std::memory_order_relaxed);
 		const auto reflections = reinterpret_cast<std::uintptr_t>(a_this);
-		std::uintptr_t material = 0;
-		TryReadPointerField(reflections, TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET, material);
+		std::uintptr_t capturedMaterial = 0;
+		TryReadPointerField(reflections, TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET, capturedMaterial);
+
+		std::uintptr_t recordedMaterial = 0;
+		const auto hasRecord = ConsumeReflectionsMaterialRecord(reflections, recordedMaterial);
 
 		if (g_repair.dtorOriginal) {
 			g_repair.dtorOriginal(a_this);
 		}
 
-		DecRefCapturedReflectionsMaterial(material);
+		if (!hasRecord) {
+			if (g_repair.armed.load(std::memory_order_acquire)) {
+				g_telemetry.decRefSkippedNoRecord.fetch_add(1, std::memory_order_relaxed);
+			}
+			return;
+		}
+
+		if (recordedMaterial == 0 || recordedMaterial != capturedMaterial) {
+			g_telemetry.recordMaterialMismatches.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+
+		DecRefCapturedReflectionsMaterial(recordedMaterial);
 	}
 
 	std::string_view MinHookStatusLabel(MH_STATUS a_status)
@@ -598,6 +698,20 @@ namespace
 		return REX::W32::GetModuleHandleW(L"watershadercrashfix.dll") != nullptr;
 	}
 
+	void LogWaterShaderCrashFixCompatibilityIfPresent(std::string_view a_phase)
+	{
+		if (!PublicWaterShaderCrashFixLoaded()) {
+			return;
+		}
+
+		bool expected = false;
+		if (g_repair.wscfDetectionLogged.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+			SKSE::log::info(
+				"watershadercrashfix.dll detected at {}: compatible; no hook overlap. WSCF's claim-site guard remains useful defense in depth.",
+				a_phase);
+		}
+	}
+
 	bool InstallReflectionsMaterialRepair()
 	{
 		if (!g_config.enableReflectionsMaterialRefcount) {
@@ -610,11 +724,7 @@ namespace
 			return true;
 		}
 
-		if (PublicWaterShaderCrashFixLoaded()) {
-			SKSE::log::info(
-				"watershadercrashfix.dll detected; continuing because {} does not hook AddWater or WSCF claim-site guards",
-				PLUGIN_NAME);
-		}
+		LogWaterShaderCrashFixCompatibilityIfPresent("repair install");
 
 		if (!VerifyBytes(
 				"BSWaterShaderMaterial scalar deleting destructor",
@@ -706,7 +816,15 @@ namespace
 
 	void OnSKSEMessage(SKSE::MessagingInterface::Message* a_message)
 	{
-		if (!a_message || !g_config.logRefcountSummary) {
+		if (!a_message) {
+			return;
+		}
+
+		if (a_message->type == SKSE::MessagingInterface::kPostLoad) {
+			LogWaterShaderCrashFixCompatibilityIfPresent("SKSE post-load");
+		}
+
+		if (!g_config.logRefcountSummary) {
 			return;
 		}
 
