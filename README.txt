@@ -30,3 +30,9 @@ INI:
 - SummaryEveryN: event interval for aggregate summary logging.
 
 This beta is not the older Water Shader Smasher diagnostics branch. It retains only aggregate refcount counters and optional summary logging; it does not install AddWater guards, render crash samplers, free-site capture hooks, cache-slot observers, binary sidecars, or PlayerCharacter update hooks.
+
+License:
+
+Water Reflections Engine Fix project source is released under the MIT License.
+See LICENSE. Third-party components remain under their own terms, recorded in
+LICENSES_AND_CREDITS.txt.
