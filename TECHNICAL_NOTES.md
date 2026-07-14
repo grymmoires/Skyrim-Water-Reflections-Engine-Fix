@@ -1,6 +1,6 @@
 # Water Reflections Engine Fix - Technical Notes
 
-This document records the reverse-engineered assumptions behind the counted-reference repair. The current working tree is the 0.9.2-beta hardening candidate derived from the field-tested 0.9.1-beta source; it still requires its own in-game smoke validation.
+This document records the reverse-engineered assumptions behind the counted-reference repair. The current working tree is the 0.9.2-beta hardening release derived from the field-tested 0.9.1-beta source. Its 2026-07-14 MOM smoke run completed with all failure and anomaly counters at zero and the Water Shader Crash Fix referee armed and silent; broader public-beta validation continues.
 
 ## Proven 1.6.1170 invariants
 
