@@ -2,6 +2,9 @@ Skyrim Water Reflections Engine Fix 0.9.2-beta
 
 Author: Rynfri
 
+Water Reflections Engine Fix project source is released under the MIT License.
+See the root LICENSE file for the full text.
+
 This package includes an SKSE plugin built with:
 
 - CommonLibSSE-NG / CommonLibVR, alandtse NG lineage

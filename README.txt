@@ -32,3 +32,9 @@ INI:
 Save in-game before quitting so the final session counters are written to the log. Healthy runs expect `recordTableFull=0`, `decRefSkippedNoRecord=0`, and `recordMaterialMismatches=0`.
 
 This beta is not the older Water Shader Smasher diagnostics branch. It retains only aggregate refcount counters and optional summary logging; it does not install AddWater guards, render crash samplers, free-site capture hooks, cache-slot observers, binary sidecars, or PlayerCharacter update hooks.
+
+License:
+
+Water Reflections Engine Fix project source is released under the MIT License.
+See LICENSE. Third-party components remain under their own terms, recorded in
+LICENSES_AND_CREDITS.txt.
