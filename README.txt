@@ -1,13 +1,13 @@
-Skyrim Water Reflections Engine Fix 0.9.1-beta
+Skyrim Water Reflections Engine Fix 0.9.2-beta
 
 This SKSE plugin is a lean counted-reference beta repair for the Skyrim SE 1.6.1170 water reflections material lifetime bug.
 
 It hooks TESWaterReflections construction and destruction so the raw water material pointer at reflections+0x40 is treated like a counted reference:
 
-- AddRef the BSWaterShaderMaterial after the constructor stores it.
+- Reserve a fixed, allocation-free per-reflections record, then AddRef the BSWaterShaderMaterial after the constructor stores it.
 - Capture reflections+0x40 before TESWaterReflections destruction.
 - Chain the original destructor.
-- DecRef the captured material after the original destructor.
+- DecRef only a matching material with a recorded repair-owned AddRef after the original destructor.
 - On refcount zero, call the verified scalar deleting destructor at SkyrimSE.exe+0x14EE970.
 
 The repair is scoped to SkyrimSE.exe 1.6.1170. It performs byte checks before arming and will stand down on unsupported runtime versions or byte mismatches.
@@ -28,6 +28,8 @@ INI:
 - EnableReflectionsMaterialRefcount: master switch for the repair.
 - LogRefcountSummary: optional aggregate AddRef/DecRef summary logging.
 - SummaryEveryN: event interval for aggregate summary logging.
+
+Save in-game before quitting so the final session counters are written to the log. Healthy runs expect `recordTableFull=0`, `decRefSkippedNoRecord=0`, and `recordMaterialMismatches=0`.
 
 This beta is not the older Water Shader Smasher diagnostics branch. It retains only aggregate refcount counters and optional summary logging; it does not install AddWater guards, render crash samplers, free-site capture hooks, cache-slot observers, binary sidecars, or PlayerCharacter update hooks.
 
