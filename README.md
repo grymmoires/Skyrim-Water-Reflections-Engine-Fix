@@ -61,7 +61,7 @@ SKSE/Plugins/WaterReflectionsEngineFix.ini
 The shipped 0.9.2-beta archive has SHA-256:
 
 ```text
-77d768792598151fc7ef7e55bf6064c86504d85c5e9c637a9fd58b00c8ad90f2
+b8b1427dec720d8549ab3a1f85212c757e854268f6db3e8a96ba5eaa4bcab766
 ```
 
 ## Compatibility
