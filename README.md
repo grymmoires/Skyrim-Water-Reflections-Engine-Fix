@@ -4,6 +4,11 @@
 
 Skyrim Water Reflections Engine Fix is an SKSE plugin that gives the raw `TESWaterReflections::waterMaterial` cache slot at `+0x40` counted ownership for the lifetime of its `TESWaterReflections` object. This prevents the cached `BSWaterShaderMaterial` from being destroyed while pooled reflections objects can still reach it.
 
+## Evidence And Documentation
+
+- [Root-Cause Dossier](docs/Water-UAF-Root-Cause-Dossier.md): the complete investigation record, evidence classifications, crash-family boundaries, validation history, limitations, and 1.0 gates.
+- [Technical Notes](TECHNICAL_NOTES.md): the repair's reverse-engineered invariants, addresses, safety behavior, and hook lifecycle.
+
 ## What It Fixes
 
 In the unmodified 1.6.1170 engine, `TESWaterReflections+0x40` stores a raw material pointer without adding a reference, and the reflections destructor does not release that slot. The material can therefore be destroyed while a pooled reflections object still retains its address. When `TESWaterSystem::AddWater` later reuses the object, it can dereference freed or repurposed memory.
