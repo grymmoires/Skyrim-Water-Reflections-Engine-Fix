@@ -112,7 +112,7 @@ The source is published for independent review. Raw addresses, object offsets, h
 
 ## Credits
 
-- **Rynfri**: root-cause investigation, instrumentation lineage, implementation, packaging, documentation, and field validation.
+- **Rynfri**: project leadership, root-cause investigation, design and iteration of the Water Shader Smasher / Water Shader Crash Fix instrumentation lineage, co-development and implementation of the counted-reference repair, ownership hardening, packaging, documentation, counter auditing, and field validation.
 - **Aaronavich**: instruction-level reverse engineering that proved the locked AddWater writer / unlocked render-reader asymmetry, established the `TESWaterReflections+0x40` material slot, proved why a bare clear relocates the crash to `AddWater+0x685`, specified the AddRef/DecRef wire points, byte-confirmed the scalar-deleting destructor path, and closed the whole-binary writer enumeration; full-source review of 0.9.1 and the soundness analysis that shaped 0.9.2's per-object ownership hardening.
 - **Talia**: independent, repeatable `AddWater+0x8B8` release-path crash evidence and diagnostic testing that helped define the rarer branch of the affected crash family.
 - **Bcoop**: extensive field testing throughout the investigation and mitigation lineage, including independent render-class crash evidence and repeated Water Shader Smasher / Water Shader Crash Fix guard runs that corroborated the stale-material feeder model and helped validate the claim-site guard under real workloads.
