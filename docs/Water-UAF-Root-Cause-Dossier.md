@@ -1,13 +1,13 @@
 # Root-Cause Dossier - Skyrim SE water-system use-after-free
-### Consolidated root-cause findings edition, revised 2026-07-14
+### Consolidated root-cause findings edition, revised 2026-07-16
 
 | Field | Value |
 |---|---|
 | Subject | Consolidated root-cause case for the cross-list water/AddWater/render CTD family: what is proven, and what closed the verdict |
 | Game version | Skyrim SE 1.6.1170 (AE). All RVAs are for this build. |
 | Investigators | **Rynfri** (MOM / WaterShaderSmasher instrumentation & field validation) · **Aaronavich** (ARR / instruction-level RE, AddWaterGuard) · testers **Talia** (MOM/AMD) and **Bcoop** (MOM/Win10) |
-| Status at writing | Primary `AddWater+0x697` UAF directly observed and replicated; final material release captured in engine teardown; the WSS/WSCF claim-guard lineage logged at least 2,622 guard activations on fatal-shaped stale reads across 10 guard-exercising runs on two machines, with zero crashes in those runs; WREF 0.9.2-beta is public. The beta repair has zero observed anomaly counters on its MOM validation runs; ARR, original-reproducer release-path, and longer-duration validation remain open before 1.0. |
-| Last updated | 2026-07-14 (consolidated root-cause findings edition; repair promoted into main report) |
+| Status at writing | Primary `AddWater+0x697` UAF directly observed and replicated; final material release captured in engine teardown; the WSS/WSCF claim-guard lineage logged at least 2,622 guard activations on fatal-shaped stale reads across 10 guard-exercising runs on two machines, with zero crashes in those runs; WREF 0.9.2-beta is public. The beta repair has zero observed anomaly counters on its MOM validation runs; ARR and longer-duration validation remain open before 1.0. The `+0x8B8` release-path relationship remains documented as strongly supported rather than repair-validated; its original route no longer reproduces the crash, so that retest is not treated as a 1.0 gate. |
+| Last updated | 2026-07-16 (consolidated root-cause findings edition; publication-audit terminology and gate-status corrections) |
 | Source documents | Root-cause and mitigation: `AddWater-0x8B8-Release-Path-Findings-for-Codex-2026-07-01.txt` (investigation record, Addenda 1–14); `WSS-064-Enforcement-Validation-Report-2026-07-02.md`; `ARR-AddWater-Mechanism-Findings-2026-06-25` (Aaronavich bundle); the 2026-06-24 MOM status report. Repair closure and validation: `MOM-to-ARR-CountedRef-2026-07-04.md`; `MOM-to-ARR-CleanDump-GreenLight-2026-07-05.md`; `ARR-to-MOM-CloneXref-2026-07-05.md`; `MOM-to-ARR-GateResults-2026-07-05.md`; `ARR-to-MOM-BetaReview-and-Gates-2026-07-12.md`; WREF 0.9.2 source commit `aa9702ffc7863f23f82ebe4a51465b4a929c7b52`; package `BUILD-MANIFEST.txt`; and the 2026-07-14 `WaterReflectionsEngineFix.log` / `watershadercrashfix.log` smoke evidence. |
 
 > **Directly observed** - recorded in a runtime artifact, binary, dump, log, or RTTI walk.

@@ -121,7 +121,7 @@ Third-party components and their licenses are recorded in [LICENSES_AND_CREDITS.
 
 ## AI Assistance And Maintenance
 
-AI-assisted tools were used during investigation, implementation review, documentation, and QA. Technical claims were checked against source code, executable bytes and disassembly, runtime logs, dumps, and field tests. The source and build instructions are published so the work can be reviewed independently. Project authorship, release decisions, and maintenance responsibility remain with Rynfri.
+AI-assisted tools, including OpenAI Codex and Anthropic Claude, were used extensively to draft and revise code, analyze evidence, review the implementation, prepare documentation, and support testing and QA. Technical claims were checked against source code, executable bytes and disassembly, runtime logs, dumps, and field tests. The source and build instructions are published so the work can be reviewed independently. Project authorship, release decisions, and maintenance responsibility remain with Rynfri.
 
 ## License
 
