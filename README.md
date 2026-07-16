@@ -113,8 +113,9 @@ The source is published for independent review. Raw addresses, object offsets, h
 ## Credits
 
 - **Rynfri**: root-cause investigation, instrumentation lineage, implementation, packaging, documentation, and field validation.
-- **Aaronavich**: instruction-level reverse engineering that established the `TESWaterReflections+0x40` material slot, proved why a bare clear relocates the crash to `AddWater+0x685`, specified the AddRef/DecRef wire points, byte-confirmed the scalar-deleting destructor path, and closed the whole-binary writer enumeration.
-- **Talia** and **Bcoop**: independent crash evidence and field validation that helped establish the affected crash family and test the repair.
+- **Aaronavich**: instruction-level reverse engineering that proved the locked AddWater writer / unlocked render-reader asymmetry, established the `TESWaterReflections+0x40` material slot, proved why a bare clear relocates the crash to `AddWater+0x685`, specified the AddRef/DecRef wire points, byte-confirmed the scalar-deleting destructor path, and closed the whole-binary writer enumeration; full-source review of 0.9.1 and the soundness analysis that shaped 0.9.2's per-object ownership hardening.
+- **Talia**: independent, repeatable `AddWater+0x8B8` release-path crash evidence and diagnostic testing that helped define the rarer branch of the affected crash family.
+- **Bcoop**: extensive field testing throughout the investigation and mitigation lineage, including independent render-class crash evidence and repeated Water Shader Smasher / Water Shader Crash Fix guard runs that corroborated the stale-material feeder model and helped validate the claim-site guard under real workloads.
 
 Third-party components and their licenses are recorded in [LICENSES_AND_CREDITS.txt](LICENSES_AND_CREDITS.txt). No Bethesda assets are included.
 
