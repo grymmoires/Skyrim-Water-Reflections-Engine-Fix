@@ -26,7 +26,7 @@ This dossier concerns the SkyrimSE.exe 1.6.1170 water-reflections lifetime defec
 | Term | Meaning in this dossier |
 |---|---|
 | MOM | Mantras of Mara, the primary field-validation list. |
-| ARR | Aaronavich's Requiem-based list and independent RE environment. |
+| ARR | Authoria - Requiem Reforged, Aaronavich's list and independent RE environment. |
 | WSS | Water Shader Smasher, the historical diagnostic/instrumentation line. |
 | WSCF | Water Shader Crash Fix, the public claim-site mitigation and independent detector. |
 | WREF | Skyrim Water Reflections Engine Fix, the counted-reference repair. |
