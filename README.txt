@@ -8,7 +8,7 @@ It hooks TESWaterReflections construction and destruction so the raw water mater
 - Capture reflections+0x40 before TESWaterReflections destruction.
 - Chain the original destructor.
 - DecRef only a matching material with a recorded repair-owned AddRef after the original destructor.
-- On refcount zero, call the verified scalar deleting destructor at SkyrimSE.exe+0x14EE970.
+- Release through the engine's material DB release at SkyrimSE.exe+0x14F7A40, which removes the DB entry before destroying the material at refcount zero.
 
 The repair is scoped to SkyrimSE.exe 1.6.1170. It performs byte checks before arming and will stand down on unsupported runtime versions or byte mismatches.
 
