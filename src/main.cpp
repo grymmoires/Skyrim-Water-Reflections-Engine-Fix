@@ -50,17 +50,19 @@ namespace
 	// SkyrimSE 1.6.1170 anchors. Whole-binary xrefs establish 0x5202B0 as the sole
 	// reflections constructor and +0x40 writer, with no repoint or clone path.
 	constexpr std::uintptr_t BS_WATER_SHADER_MATERIAL_VTABLE_RVA = 0x1AC02F8;
-	constexpr std::uintptr_t BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_RVA = 0x14EE970;
+	// Shared materials are listed in the engine's material DB. Its release takes the DB lock,
+	// decrements, and at zero removes the DB entry before it deletes the material.
+	constexpr std::uintptr_t BS_SHADER_MATERIAL_DB_RELEASE_RVA = 0x14F7A40;
+	constexpr std::uintptr_t BS_SHADER_MATERIAL_DB_SINGLETON_RVA = 0x3187758;
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_DTOR_RVA = 0x527480;
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_CTOR_STORE_RVA = 0x5202B0;
 	constexpr std::uintptr_t TES_WATER_REFLECTIONS_WATER_MATERIAL_OFFSET = 0x40;
 	constexpr std::uintptr_t BS_REFCOUNT_OFFSET = 0x8;
-	constexpr std::uint32_t  MAX_REFCOUNT_CAS_ATTEMPTS = 16;
 	constexpr std::size_t    REFLECTIONS_RECORD_CAPACITY = 1024;
 	constexpr std::uintptr_t REFLECTIONS_RECORD_RESERVED = 1;
 
-	constexpr std::array<std::uint8_t, 15> BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_BYTES{
-		0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xDA, 0x48, 0x8B, 0xF9
+	constexpr std::array<std::uint8_t, 15> BS_SHADER_MATERIAL_DB_RELEASE_BYTES{
+		0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44
 	};
 	constexpr std::array<std::uint8_t, 15> TES_WATER_REFLECTIONS_DTOR_BYTES{
 		0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF
@@ -69,7 +71,7 @@ namespace
 		0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x4B, 0x08, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x49, 0xC7
 	};
 
-	using MaterialDtorWrapper_t = void*(__fastcall*)(void*, std::uint32_t);
+	using MaterialDBRelease_t = void(__fastcall*)(void*, void*);
 	using ReflectionsCtor_t = void*(__fastcall*)(void*, void*, void*, std::uintptr_t, std::uintptr_t);
 	using ReflectionsDtor_t = void(__fastcall*)(void*);
 
@@ -406,40 +408,19 @@ namespace
 		}
 	}
 
-	bool TryInterlockedDecrementRefcount(
-		std::uintptr_t a_material,
-		std::uint32_t& a_oldRefcount,
-		std::uint32_t& a_newRefcount)
+	bool TryReadRefcount(std::uintptr_t a_material, LONG& a_refcount)
 	{
-		a_oldRefcount = 0;
-		a_newRefcount = 0;
+		a_refcount = 0;
 		if (!IsWritableUInt32Field(a_material, BS_REFCOUNT_OFFSET)) {
 			return false;
 		}
 
 		const auto field = reinterpret_cast<volatile LONG*>(a_material + BS_REFCOUNT_OFFSET);
 		__try {
-			// Bound contention work in the destructor path; failure leaves an extra reference
-			// rather than risking an underflow or an unbounded spin.
-			for (std::uint32_t attempt = 0; attempt < MAX_REFCOUNT_CAS_ATTEMPTS; ++attempt) {
-				const auto observed = ::InterlockedCompareExchange(field, 0, 0);
-				if (observed <= 0) {
-					return false;
-				}
-
-				const auto desired = observed - 1;
-				const auto previous = ::InterlockedCompareExchange(field, desired, observed);
-				if (previous == observed) {
-					a_oldRefcount = static_cast<std::uint32_t>(observed);
-					a_newRefcount = static_cast<std::uint32_t>(desired);
-					return true;
-				}
-				_mm_pause();
-			}
-			return false;
+			a_refcount = ::InterlockedCompareExchange(field, 0, 0);
+			return true;
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
-			a_oldRefcount = 0;
-			a_newRefcount = 0;
+			a_refcount = 0;
 			return false;
 		}
 	}
@@ -490,15 +471,19 @@ namespace
 		}
 	}
 
-	void DestroyMaterialViaScalarDeletingDtor(std::uintptr_t a_material)
+	// Calling the material destructor directly would leave its DB entry behind, and the next
+	// lookup of that key would call into the freed block (SkyrimSE.exe+0x14F79AA).
+	bool ReleaseMaterialThroughDB(std::uintptr_t a_material)
 	{
-		if (a_material == 0) {
-			return;
+		const auto base = REL::Module::get().base();
+		auto* const db = *reinterpret_cast<void* const*>(base + BS_SHADER_MATERIAL_DB_SINGLETON_RVA);
+		if (a_material == 0 || db == nullptr) {
+			return false;
 		}
 
-		const auto dtorAddress = REL::Module::get().base() + BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_RVA;
-		auto* dtor = reinterpret_cast<MaterialDtorWrapper_t>(dtorAddress);
-		(void)dtor(reinterpret_cast<void*>(a_material), 1);
+		auto* release = reinterpret_cast<MaterialDBRelease_t>(base + BS_SHADER_MATERIAL_DB_RELEASE_RVA);
+		release(db, reinterpret_cast<void*>(a_material));
+		return true;
 	}
 
 	ReflectionsMaterialRecord* ReserveReflectionsMaterialRecord()
@@ -614,19 +599,23 @@ namespace
 			return;
 		}
 
-		std::uint32_t oldRefcount = 0;
-		std::uint32_t newRefcount = 0;
-		if (!TryInterlockedDecrementRefcount(a_material, oldRefcount, newRefcount)) {
+		// The count is read only to refuse an underflow and for telemetry; the decrement itself
+		// happens under the DB lock inside the engine release.
+		LONG observedRefcount = 0;
+		if (!TryReadRefcount(a_material, observedRefcount)) {
 			g_telemetry.interlockedFailures.fetch_add(1, std::memory_order_relaxed);
+			g_telemetry.decRefFailures.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (observedRefcount <= 0 || !ReleaseMaterialThroughDB(a_material)) {
 			g_telemetry.decRefFailures.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 
 		g_telemetry.decRefs.fetch_add(1, std::memory_order_relaxed);
 		g_telemetry.netRepairRefs.fetch_sub(1, std::memory_order_relaxed);
-		if (oldRefcount == 1) {
+		if (observedRefcount == 1) {
 			g_telemetry.zeroCrossings.fetch_add(1, std::memory_order_relaxed);
-			DestroyMaterialViaScalarDeletingDtor(a_material);
 		}
 		MaybeLogRefcountSummary("periodic-decref");
 	}
@@ -727,9 +716,9 @@ namespace
 		LogWaterShaderCrashFixCompatibilityIfPresent("repair install");
 
 		if (!VerifyBytes(
-				"BSWaterShaderMaterial scalar deleting destructor",
-				BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_RVA,
-				BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_BYTES) ||
+				"BSShaderMaterial DB release",
+				BS_SHADER_MATERIAL_DB_RELEASE_RVA,
+				BS_SHADER_MATERIAL_DB_RELEASE_BYTES) ||
 			!VerifyBytes("TESWaterReflections constructor", TES_WATER_REFLECTIONS_CTOR_STORE_RVA, TES_WATER_REFLECTIONS_CTOR_ENTRY_BYTES) ||
 			!VerifyBytes("TESWaterReflections destructor", TES_WATER_REFLECTIONS_DTOR_RVA, TES_WATER_REFLECTIONS_DTOR_BYTES)) {
 			SKSE::log::critical(
@@ -806,11 +795,11 @@ namespace
 
 		g_repair.armed.store(true, std::memory_order_release);
 		SKSE::log::info(
-			"{} armed: ctor=SkyrimSE.exe+0x{:X} dtor=SkyrimSE.exe+0x{:X} materialDtor=SkyrimSE.exe+0x{:X}",
+			"{} armed: ctor=SkyrimSE.exe+0x{:X} dtor=SkyrimSE.exe+0x{:X} materialRelease=SkyrimSE.exe+0x{:X}",
 			PLUGIN_NAME,
 			TES_WATER_REFLECTIONS_CTOR_STORE_RVA,
 			TES_WATER_REFLECTIONS_DTOR_RVA,
-			BS_WATER_SHADER_MATERIAL_DTOR_WRAPPER_RVA);
+			BS_SHADER_MATERIAL_DB_RELEASE_RVA);
 		return true;
 	}
 

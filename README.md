@@ -23,7 +23,7 @@ The plugin hooks the verified `TESWaterReflections` constructor and destructor o
 2. Before destruction, it captures the cached material and consumes the matching table entry exactly once.
 3. It calls the original reflections destructor.
 4. It releases only a material that matches the recorded repair-owned reference.
-5. If that release reaches zero, it calls the verified material scalar deleting destructor directly.
+5. The release goes through the engine's verified material DB release, which removes the material's DB entry before destroying it when the count reaches zero.
 
 Missing records, mismatches, failed atomic operations, or a full record table stand down without forcing a release. The repair deliberately prefers a detectable extra reference over an underflow, double destruction, or premature free.
 
